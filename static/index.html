@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RDF Triple-Checker</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+
+<body>
+    <h1>RDF Triple-Checker</h1>
+
+    <div id="form-container">
+        <p>This tool helps find typos and common errors in RDF data.</p>
+        <p>Enter a URI or URL which will resolve to some RDF Triples.</p>
+
+        <form id="check-form">
+            <table style="width: 80%; margin: auto;">
+                <tr>
+                    <td style="text-align: right; white-space: nowrap;">URI/URL:</td>
+                    <td style="width: 100%;">
+                        <input id="uri" name="uri" value="" style="width: 100%;" />
+                    </td>
+                </tr>
+            </table>
+            <div style="margin-top: 0.5em">
+                Output:
+                <label><input checked="checked" type="radio" name="output" value="html" /> HTML</label>
+                <label><input type="radio" name="output" value="json" /> JSON</label>
+            </div>
+            <div>
+                <input style="margin-top: 0.5em" value="Check" type="submit" />
+            </div>
+        </form>
+
+        <p>
+            Drag this
+            <a class="bookmarklet"
+                href="javascript:window.location = 'http://localhost:8080/?uri='+encodeURIComponent(window.location.href);">3-Check</a>
+            bookmarklet to your bookmarks to create a quick button for sending your current URL to triple-checker.
+        </p>
+    </div>
+
+    <div id="loading" style="display: none;">
+        <div class="message">Loading and checking RDF data...</div>
+    </div>
+
+    <div id="results" style="display: none;"></div>
+
+    <script>
+        const form = document.getElementById('check-form');
+        const uriInput = document.getElementById('uri');
+        const resultsDiv = document.getElementById('results');
+        const loadingDiv = document.getElementById('loading');
+        const formContainer = document.getElementById('form-container');
+
+        // Auto-focus URI input
+        uriInput.focus();
+
+        // Check if URI is provided in query string
+        const urlParams = new URLSearchParams(window.location.search);
+        const uriParam = urlParams.get('uri');
+        if (uriParam) {
+            uriInput.value = uriParam;
+            // Set output format if specified
+            const outputParam = urlParams.get('output');
+            if (outputParam === 'json') {
+                document.querySelector('input[value="json"]').checked = true;
+            }
+            // Auto-submit form to show results
+            setTimeout(() => form.dispatchEvent(new Event('submit')), 100);
+        }
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+
+            const uri = uriInput.value.trim();
+            if (!uri) {
+                alert('Please enter a URI');
+                return;
+            }
+
+            const outputFormat = document.querySelector('input[name="output"]:checked').value;
+
+            // Update URL to match form state (like PHP version)
+            const newUrl = `${window.location.pathname}?uri=${encodeURIComponent(uri)}&output=${outputFormat}`;
+            window.history.pushState({}, '', newUrl);
+
+            // Show loading, hide results
+            loadingDiv.style.display = 'block';
+            resultsDiv.style.display = 'none';
+            resultsDiv.innerHTML = '';
+
+            try {
+                const response = await fetch(`/check?uri=${encodeURIComponent(uri)}`);
+                const data = await response.json();
+
+                loadingDiv.style.display = 'none';
+
+                if (outputFormat === 'json') {
+                    displayJSON(data);
+                } else {
+                    displayHTML(data);
+                }
+
+                resultsDiv.style.display = 'block';
+            } catch (error) {
+                loadingDiv.style.display = 'none';
+                resultsDiv.innerHTML = `<div class="error"><h3>Error</h3><p>${error.message}</p></div>`;
+                resultsDiv.style.display = 'block';
+            }
+        });
+
+        function displayJSON(data) {
+            resultsDiv.innerHTML = `<pre style="text-align: left; margin: 20px; background: #f5f5f5; padding: 20px; border-radius: 5px; overflow: auto;">${JSON.stringify(data, null, 2)}</pre>`;
+        }
+
+        function displayHTML(data) {
+            let html = '';
+
+            // Show error if not loaded
+            if (!data.loaded) {
+                html += `<div class="error"><h3>Error loading: ${escapeHtml(data.uri)}</h3><ul>`;
+                for (const error of data.load_errors || []) {
+                    html += `<li>${escapeHtml(error)}</li>`;
+                }
+                html += '</ul></div>';
+                resultsDiv.innerHTML = html;
+                return;
+            }
+
+            html += `<div class="message">Loaded ${data.triples_count} triples</div>`;
+
+            // Namespaces section
+            html += '<h2>Namespaces</h2>';
+            html += '<table class="results">';
+            html += '<tr><th>Namespace</th><th>Looks Legit?</th></tr>';
+
+            for (const [ns, info] of Object.entries(data.namespaces || {})) {
+                const nscell = `<td><a href="${ns}">${escapeHtml(ns)}</a></td>`;
+
+                if (info.found) {
+                    html += `<tr class="good">${nscell}<td>Matched common namespace. Prefix <strong>${info.prefix}</strong></td></tr>`;
+                } else if (info.nearest) {
+                    const dist = info.nearest.distance;
+                    if (dist <= 3) {
+                        html += `<tr class="bad">${nscell}<td>VERY close match to &lt;${info.nearest.namespace}&gt; .. probable typo? <span class="diff">[diff=${dist}]</span></td></tr>`;
+                    } else if (dist <= 8) {
+                        html += `<tr class="bad">${nscell}<td>Somewhat similar to &lt;${info.nearest.namespace}&gt; .. possible typo? <span class="diff">[diff=${dist}]</span></td></tr>`;
+                    } else {
+                        html += `<tr class="unknown">${nscell}<td>No match to common namespaces</td></tr>`;
+                    }
+                } else {
+                    html += `<tr class="unknown">${nscell}<td>No match to common namespaces</td></tr>`;
+                }
+            }
+
+            html += '</table>';
+
+            // Terms section
+            html += '<h2>Terms</h2>';
+            html += '<table class="results">';
+            html += '<tr><th>Count</th><th>Type</th><th style="text-align:right">Namespace</th><th>Term</th><th colspan="2">Looks Legit?</th></tr>';
+
+            for (const [ns, nsinfo] of Object.entries(data.namespaces || {})) {
+                for (const [term, terminfo] of Object.entries(nsinfo.terms || {})) {
+                    let rowClass = 'unknown';
+                    if (nsinfo.loaded && terminfo.found) {
+                        rowClass = 'good';
+                    } else if (nsinfo.loaded && !terminfo.found) {
+                        rowClass = 'bad';
+                    }
+
+                    html += `<tr class="${rowClass}">`;
+                    html += `<td class="count">${terminfo.count}</td>`;
+                    html += `<td class="type">${terminfo.type}</td>`;
+                    html += `<td class="ns" style="text-align:right;font-size:80%">${ns}</td>`;
+                    html += `<td class="term"><a href="${ns}${term}">${term}</a></td>`;
+
+                    if (!nsinfo.loaded) {
+                        html += '<td class="legit">?</td>';
+                        html += '<td class="comment"> - Namespace not loaded</td>';
+                    } else if (terminfo.found) {
+                        html += '<td class="legit">OK</td>';
+                        html += '<td class="comment"> - Looks good.</td>';
+                    } else if (terminfo.nearest) {
+                        const dist = terminfo.nearest.distance;
+                        if (dist <= 3) {
+                            html += '<td class="legit">ERROR</td>';
+                            html += `<td class="comment"> - VERY close match to "${terminfo.nearest.term}" .. probable typo? <span class="diff">[diff=${dist}]</span></td>`;
+                        } else if (dist <= 8) {
+                            html += '<td class="legit">ERROR</td>';
+                            html += `<td class="comment"> - Possible match to "${terminfo.nearest.term}" .. probable typo? <span class="diff">[diff=${dist}]</span></td>`;
+                        } else {
+                            html += '<td class="legit">ERROR</td>';
+                            html += '<td class="comment"> - No near matches found</td>';
+                        }
+                    } else {
+                        html += '<td class="legit">ERROR</td>';
+                        html += '<td class="comment"> - No near matches found</td>';
+                    }
+
+                    html += '</tr>';
+                }
+            }
+
+            html += '</table>';
+
+            // Datatype errors section
+            if (data.datatype_errors && Object.keys(data.datatype_errors).length > 0) {
+                html += '<h2>Literals</h2>';
+                html += '<table class="results">';
+                html += '<tr><th>Datatype</th><th>Value</th><th>Issues</th></tr>';
+
+                for (const [datatype, datatypeErrors] of Object.entries(data.datatype_errors)) {
+                    let rows = 0;
+                    for (const [literal, issues] of Object.entries(datatypeErrors)) {
+                        rows += Object.keys(issues).length;
+                    }
+
+                    html += `<tr class="bad"><td class="datatype" rowspan="${rows}">${datatype}</td>`;
+
+                    let firstValue = true;
+                    for (const [literal, issues] of Object.entries(datatypeErrors)) {
+                        if (!firstValue) html += '<tr class="bad">';
+                        html += `<td rowspan="${Object.keys(issues).length}">"${escapeHtml(literal)}"</td>`;
+
+                        let firstIssue = true;
+                        for (const [issue, count] of Object.entries(issues)) {
+                            if (!firstIssue) html += '<tr class="bad">';
+                            html += '<td>';
+                            html += issue;
+                            if (count > 1) html += ` (${count} counts)`;
+                            html += '</td></tr>';
+                            firstIssue = false;
+                        }
+                        firstValue = false;
+                    }
+                }
+
+                html += '</table>';
+            }
+
+            resultsDiv.innerHTML = html;
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+    </script>
+</body>
+
+</html>
